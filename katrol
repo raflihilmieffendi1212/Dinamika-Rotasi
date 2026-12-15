@@ -1,0 +1,69 @@
+"""Studi kasus Fisika Terapan - Dinamika Rotasi.
+katrol/piringan digerakkan massa gantung (identifikasi momen inersia I).
+
+    # Kasus 2
+    k = katrol_konstan(p)
+    say(f"[K2] I={k['I']:.5f} kg m2  alpha={k['alpha']:.4f} rad/s2  a={k['a']:.5f} m/s2  T={k['T']:.4f} N  t={k['t']:.4f} s  v={k['v']:.4f} m/s")
+    _, y = rk4(katrol_rhs(replace(p, b=0.0)), [0.0, 0.0], 1e-4, k["t"])
+    w_an = k["alpha"] * (len(y) - 1) * 1e-4
+    say(f"[K2] verifikasi b=0: galat omega RK4={abs(y[-1,1]-w_an)/w_an:.2e}")
+    h = p.tinggi
+    Ein = p.m_gantung * G * h
+    W_f = p.tau_f * h / p.r_drum
+    Ek = 0.5 * p.m_gantung * k["v"]**2 + 0.5 * k["I"] * (k["v"] / p.r_drum)**2
+    say(f"[K2] energi: mgh={Ein:.5f} J, Ek={Ek:.5f} J, kerja gesek={W_f:.5f} J, residu relatif={abs(Ein-Ek-W_f)/Ein:.2e}")
+    konv = konvergensi(p)
+    for i, (dt, e) in enumerate(konv):
+        orde = "" if i == 0 else f" orde={np.log2(konv[i-1][1]/e):.2f}"
+        say(f"[K2] konvergensi dt={dt}: galat={e:.3e}{orde}")
+    ia, il = identifikasi_I(p)
+    say(f"[K2] I dari encoder: abaikan gesekan={ia:.6f} ({(ia/k['I']-1)*100:+.2f}%), model lengkap={il:.6f} ({(il/k['I']-1)*100:+.2f}%)")
+
+    m_list = [0.05, 0.10, 0.20, 0.40]
+    M_list = [0.5, 1.0, 2.0]
+    tf_list = [0.0, 0.001, 0.002]
+    rows = []
+    for M in M_list:
+        for m in m_list:
+            for tf in tf_list:
+                q = replace(p, M_disk=M, m_gantung=m, tau_f=tf)
+                r = katrol_konstan(q)
+                e1, e2 = identifikasi_I(q)
+                rows.append([M, m, tf, r["I"], r["a"], r["T"], r["t"], (e1 / r["I"] - 1) * 100, (e2 / r["I"] - 1) * 100])
+    tulis_csv(out / "kasus2_variasi.csv", ["M_disk", "m_gantung", "tau_f", "I", "a_b0", "T_b0", "t_b0", "galat_I_abaikan_pct", "galat_I_lengkap_pct"], rows)
+
+    ms = np.linspace(0.05, 0.40, 100)
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    for M in M_list:
+        ax.plot(ms, [katrol_konstan(replace(p, M_disk=M, m_gantung=m))["a"] for m in ms], label=f"M piringan={M} kg")
+    ax.set(xlabel="Massa gantung (kg)", ylabel="Percepatan (m/s^2)", title="Gambar 4. Percepatan terhadap massa gantung")
+    ax.legend(); ax.grid(alpha=.3); simpan(fig, out / "g4_percepatan.png")
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    for tf in tf_list:
+        ax.plot(ms, [(identifikasi_I(replace(p, m_gantung=m, tau_f=tf))[0] / I_disk(p) - 1) * 100 for m in ms], label=f"tau_f={tf} N m")
+    ax.set(xlabel="Massa gantung (kg)", ylabel="Galat I (%)", title="Gambar 5. Bias I bila gesekan diabaikan")
+    ax.legend(); ax.grid(alpha=.3); simpan(fig, out / "g5_bias_I.png")
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    ax.loglog([d for d, _ in konv], [e for _, e in konv], "o-", label="galat RK4")
+    ref = [konv[0][1] * (d / konv[0][0])**4 for d, _ in konv]
+    ax.loglog([d for d, _ in konv], ref, "k--", label="acuan orde 4")
+    ax.set(xlabel="Langkah waktu (s)", ylabel="Galat relatif omega", title="Gambar 6. Konvergensi RK4 (gesekan viskos)")
+    ax.legend(); ax.grid(alpha=.3, which="both"); simpan(fig, out / "g6_konvergensi.png")
+
+    (out / "ringkasan.txt").write_text("\n".join(log) + "\n")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--set", action="append", default=[], metavar="nama=nilai")
+    args = ap.parse_args()
+    nama_valid = {f.name: f.type for f in fields(P)}
+    ubah = {}
+    for s in args.set:
+        key, _, val = s.partition("=")
+        if key not in nama_valid:
+            ap.error(f"parameter tidak dikenal: {key}. Pilihan: {', '.join(nama_valid)}")
+        ubah[key] = int(val) if key == "cpr" else float(val)
+    jalankan(replace(P(), **ubah))

@@ -1,0 +1,283 @@
+"""Studi kasus Fisika Terapan - Dinamika Rotasi.
+
+Kasus 1: benda menggelinding pada bidang miring (identifikasi c = I/(m R^2)).
+
+Jalankan:  python dinamika_rotasi.py            (parameter bawaan)
+           python dinamika_rotasi.py --set theta_deg=15 --set m_gantung=0.2
+Semua keluaran (CSV, PNG, ringkasan.txt) ditulis ke folder ./keluaran
+"""
+import argparse
+import csv
+from dataclasses import dataclass, replace, fields
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+G = 9.80665  # m/s^2, gravitasi standar
+
+
+@dataclass(frozen=True)
+class P:
+    # Kasus 1 (nilai rancangan / asumsi)
+    massa: float = 0.50      # kg
+    radius: float = 0.050    # m
+    panjang: float = 1.00    # m, jarak antar photogate (mulai dari diam)
+    theta_deg: float = 10.0  # derajat
+    c: float = 0.5           # I/(m R^2); silinder pejal
+    mu_s: float = 0.30
+    mu_k: float = 0.25
+    u_t: float = 0.001       # s, ketidakpastian baku waktu
+    u_theta_deg: float = 0.2 # derajat
+    u_L: float = 0.001       # m
+    # Kasus 2 (nilai rancangan / asumsi)
+    M_disk: float = 1.00     # kg
+    R_disk: float = 0.100    # m
+    r_drum: float = 0.020    # m
+    m_gantung: float = 0.10  # kg
+    tau_f: float = 0.0010    # N m, gesekan Coulomb poros
+    b: float = 0.0002        # N m s, gesekan viskos
+    tinggi: float = 0.80     # m
+    cpr: int = 2400          # hitungan encoder per putaran (600 PPR x4)
+
+
+# ---------- Integrator ----------
+def rk4(f, y0, dt, t_end):
+    n = int(round(t_end / dt))
+    t = np.arange(n + 1) * dt
+    y = np.empty((n + 1, len(y0)))
+    y[0] = y0
+    for i in range(n):
+        k1 = f(y[i])
+        k2 = f(y[i] + 0.5 * dt * k1)
+        k3 = f(y[i] + 0.5 * dt * k2)
+        k4 = f(y[i] + dt * k3)
+        y[i + 1] = y[i] + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+    return t, y
+
+
+# ---------- Kasus 1 ----------
+def mu_min(theta_deg, c):
+    return c / (1 + c) * np.tan(np.radians(theta_deg))
+
+
+def gelinding(p):
+    """Percepatan, waktu, kecepatan akhir, gaya gesek; menangani kasus selip."""
+    th = np.radians(p.theta_deg)
+    slip = p.mu_s < mu_min(p.theta_deg, p.c)
+    if not slip:
+        a = G * np.sin(th) / (1 + p.c)
+        f = p.c * p.massa * a
+        alpha = a / p.radius
+    else:
+        f = p.mu_k * p.massa * G * np.cos(th)
+        a = G * np.sin(th) - f / p.massa
+        alpha = f * p.radius / (p.c * p.massa * p.radius**2)
+    t = np.sqrt(2 * p.panjang / a)
+    return dict(a=a, alpha=alpha, f=f, t=t, v=a * t, slip=bool(slip))
+
+
+def cek_gelinding(p, dt=1e-4):
+    an = gelinding(p)
+    t, y = rk4(lambda y: np.array([y[1], an["a"]]), [0.0, 0.0], dt, an["t"] * 1.2)
+    t_num = np.interp(p.panjang, y[:, 0], t)
+    h = p.panjang * np.sin(np.radians(p.theta_deg))
+    v = an["v"]
+    w = an["alpha"] * an["t"]
+    ek = 0.5 * p.massa * v**2 + 0.5 * p.c * p.massa * p.radius**2 * w**2
+    ep = p.massa * G * h
+    return t_num, abs(t_num - an["t"]) / an["t"], abs(ek - ep) / ep, ep - ek
+
+
+def u_c(p):
+    """Ketidakpastian c = g sin(theta) t^2/(2L) - 1 (propagasi linear)."""
+    th = np.radians(p.theta_deg)
+    r = gelinding(p)
+    if r["slip"]:  # rumus identifikasi c tidak berlaku saat selip
+        return (np.nan,) * 4
+    t = r["t"]
+    kt = (1 + p.c) * 2 * p.u_t / t
+    kth = (1 + p.c) * np.radians(p.u_theta_deg) / np.tan(th)
+    kl = (1 + p.c) * p.u_L / p.panjang
+    return kt, kth, kl, np.sqrt(kt**2 + kth**2 + kl**2)
+
+
+def u_c_montecarlo(p, n=200_000, seed=1):
+    rng = np.random.default_rng(seed)
+    t = rng.normal(gelinding(p)["t"], p.u_t, n)
+    th = rng.normal(np.radians(p.theta_deg), np.radians(p.u_theta_deg), n)
+    L = rng.normal(p.panjang, p.u_L, n)
+    return np.std(G * np.sin(th) * t**2 / (2 * L) - 1)
+
+
+# ---------- Kasus 2 ----------
+def I_disk(p):
+    return 0.5 * p.M_disk * p.R_disk**2
+
+
+def katrol_konstan(p):
+    """Model tanpa gesekan viskos (b = 0)."""
+    I = I_disk(p)
+    tau = p.m_gantung * G * p.r_drum - p.tau_f
+    if tau <= 0:
+        raise ValueError("Torsi penggerak tidak melebihi gesekan: sistem diam.")
+    alpha = tau / (I + p.m_gantung * p.r_drum**2)
+    a = alpha * p.r_drum
+    T = p.m_gantung * (G - a)
+    t = np.sqrt(2 * p.tinggi / a)
+    return dict(I=I, alpha=alpha, a=a, T=T, t=t, v=a * t)
+
+
+def katrol_viskos_analitik(p, t):
+    J = I_disk(p) + p.m_gantung * p.r_drum**2
+    w_inf = (p.m_gantung * G * p.r_drum - p.tau_f) / p.b
+    tc = J / p.b
+    w = w_inf * (1 - np.exp(-t / tc))
+    th = w_inf * (t - tc * (1 - np.exp(-t / tc)))
+    return th, w
+
+
+def katrol_rhs(p):
+    J = I_disk(p) + p.m_gantung * p.r_drum**2
+    tau = p.m_gantung * G * p.r_drum - p.tau_f
+    return lambda y: np.array([y[1], (tau - p.b * y[1]) / J])
+
+
+def konvergensi(p, T=4.0):
+    exact = katrol_viskos_analitik(p, T)[1]
+    hasil = []
+    for dt in (1.0, 0.5, 0.25, 0.125):
+        _, y = rk4(katrol_rhs(p), [0.0, 0.0], dt, T)
+        hasil.append((dt, abs(y[-1, 1] - exact) / exact))
+    return hasil
+
+
+def identifikasi_I(p, T=3.0, fs=100.0):
+    """Data encoder sintetis (dengan gesekan Coulomb + viskos) -> estimasi I."""
+    t = np.arange(0, T, 1 / fs)
+    theta, _ = katrol_viskos_analitik(p, t)
+    res = 2 * np.pi / p.cpr
+    theta_q = np.floor(theta / res) * res
+    alpha_fit = 2 * np.polyfit(t, theta_q, 2)[0]
+    mr2 = p.m_gantung * p.r_drum**2
+    mgr = p.m_gantung * G * p.r_drum
+    I_abaikan = mgr / alpha_fit - mr2
+    # model lengkap: tau - b*w = J*alpha  -> regresi integral
+    integ_theta = theta_q - theta_q[0]
+    w_int = 0.5 * (mgr - p.tau_f) * t**2
+    cum = np.concatenate([[0], np.cumsum(0.5 * (integ_theta[1:] + integ_theta[:-1]) / fs)])
+    J = np.linalg.lstsq(theta_q[:, None], w_int - p.b * cum, rcond=None)[0][0]
+    return I_abaikan, J - mr2
+
+
+# ---------- Keluaran ----------
+def tulis_csv(path, header, rows):
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def simpan(fig, path):
+    fig.tight_layout()
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def diagram_bebas(out):
+    """Diagram benda bebas kedua kasus (skematik)."""
+    def panah(ax, x0, y0, dx, dy, teks, warna):
+        ax.annotate("", xy=(x0 + dx, y0 + dy), xytext=(x0, y0),
+                    arrowprops=dict(arrowstyle="->", color=warna, lw=2))
+        if teks:
+            ax.text(x0 + dx * 1.12, y0 + dy * 1.12, teks, color=warna,
+                    ha="center", va="center", fontsize=11)
+
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 4.6))
+    th = np.radians(22)
+    u = np.array([np.cos(th), -np.sin(th)])   # +x: menuruni bidang
+    n = np.array([np.sin(th), np.cos(th)])    # +y: normal bidang
+    R = 0.5
+    O = np.array([0.0, 0.0])
+    kontak = O - R * n
+    pts = np.array([kontak - 2.0 * u, kontak + 2.0 * u])
+    a1.plot(pts[:, 0], pts[:, 1], "k")
+    ujung = kontak + 2.0 * u
+    a1.plot([ujung[0] - 1.3, ujung[0]], [ujung[1], ujung[1]], "k--", lw=1)
+    a1.text(ujung[0] - 0.85, ujung[1] + 0.09, "theta", fontsize=10)
+    a1.add_patch(plt.Circle(O, R, fill=False, lw=1.5))
+    panah(a1, *O, 0, -1.3, "m g", "tab:red")
+    panah(a1, *kontak, *(1.2 * n), "N", "tab:blue")
+    panah(a1, *kontak, *(-1.0 * u), "f", "tab:green")
+    panah(a1, *(O + 0.75 * n), *(0.9 * u), "+x, a", "black")
+    a1.set_title("(a) Kasus 1: menggelinding")
+
+    a2.add_patch(plt.Circle((0, 0.6), 0.75, fill=False, lw=1.5))
+    a2.add_patch(plt.Circle((0, 0.6), 0.25, fill=False, lw=1.5))
+    a2.plot([0.25, 0.25], [0.6, -0.9], "k", lw=1)
+    a2.add_patch(plt.Rectangle((0.03, -1.3), 0.44, 0.4, fill=False, lw=1.5))
+    panah(a2, 0.25, 0.6, 0, -0.55, "", "tab:blue")
+    panah(a2, 0.25, -0.9, 0, 0.55, "", "tab:blue")
+    a2.text(0.5, -0.3, "T", color="tab:blue")
+    a2.text(0.45, -0.55, "T", color="tab:blue")
+    panah(a2, 0.25, -1.3, 0, -0.55, "m g", "tab:red")
+    panah(a2, 0.9, -0.5, 0, -0.7, "+y, a", "black")
+    a2.annotate("", xy=(0.55, 1.42), xytext=(-0.55, 1.42),
+                arrowprops=dict(arrowstyle="->", connectionstyle="arc3,rad=-0.4"))
+    a2.text(0, 1.82, "+alpha", ha="center")
+    a2.text(-1.45, 0.6, "tau_f, b omega\n(melawan putaran)", ha="center", fontsize=9)
+    a2.set_title("(b) Kasus 2: piringan, drum r, massa m")
+    for ax in (a1, a2):
+        ax.set_aspect("equal"); ax.set_xlim(-2.3, 2.1); ax.set_ylim(-2.1, 2.0); ax.axis("off")
+    simpan(fig, out / "g0_diagram.png")
+
+
+def jalankan(p, out=Path("keluaran")):
+    out.mkdir(exist_ok=True)
+    diagram_bebas(out)
+    log = []
+    say = lambda s: (log.append(s), print(s))
+
+    th_list = [5, 10, 15, 20, 25]
+    c_list = [(0.4, "bola pejal"), (0.5, "silinder pejal"), (1.0, "cincin tipis")]
+
+    g = gelinding(p)
+    say(f"[K1] a={g['a']:.4f} m/s2  alpha={g['alpha']:.3f} rad/s2  f={g['f']:.4f} N  t={g['t']:.4f} s  v={g['v']:.4f} m/s  selip={g['slip']}")
+    say(f"[K1] mu_s minimum={mu_min(p.theta_deg, p.c):.4f}")
+    if not g["slip"]:
+        tn, et, ee, _ = cek_gelinding(p)
+        say(f"[K1] verifikasi: t_RK4={tn:.6f} s, galat relatif={et:.2e}, galat energi={ee:.2e}")
+        kt, kth, kl, tot = u_c(p)
+        say(f"[K1] u(c): waktu={kt:.4f} sudut={kth:.4f} panjang={kl:.4f} total={tot:.4f}; Monte Carlo={u_c_montecarlo(p):.4f}")
+
+    rows = []
+    for c, nama in c_list:
+        for th in th_list:
+            q = replace(p, c=c, theta_deg=th)
+            r = gelinding(q)
+            rows.append([nama, c, th, r["a"], r["t"], r["v"], mu_min(th, c), r["slip"], u_c(q)[3]])
+    tulis_csv(out / "kasus1_variasi.csv", ["benda", "c", "theta_deg", "a", "t", "v", "mu_min", "selip", "u_c"], rows)
+
+    ths = np.linspace(5, 25, 100)
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    for c, nama in c_list:
+        ax.plot(ths, [gelinding(replace(p, c=c, theta_deg=x))["t"] for x in ths], label=f"{nama} (c={c})")
+    ax.set(xlabel="Sudut bidang (derajat)", ylabel="Waktu tempuh (s)", title="Gambar 1. Waktu tempuh terhadap sudut")
+    ax.legend(); ax.grid(alpha=.3); simpan(fig, out / "g1_waktu.png")
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    ths2 = np.linspace(5, 60, 150)
+    for c, nama in c_list:
+        ax.plot(ths2, mu_min(ths2, c), label=f"{nama}")
+    ax.axhline(p.mu_s, color="k", ls="--", label=f"mu_s asumsi = {p.mu_s}")
+    ax.set(xlabel="Sudut bidang (derajat)", ylabel="mu_s minimum (-)", title="Gambar 2. Batas menggelinding tanpa selip")
+    ax.legend(); ax.grid(alpha=.3); simpan(fig, out / "g2_batas_selip.png")
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    U = np.array([u_c(replace(p, theta_deg=x)) for x in ths])
+    for i, nama in enumerate(["waktu", "sudut", "panjang", "gabungan"]):
+        ax.plot(ths, U[:, i], label=nama)
+    ax.set(xlabel="Sudut bidang (derajat)", ylabel="Ketidakpastian baku c (-)", title="Gambar 3. Sumber ketidakpastian c")
+    ax.legend(); ax.grid(alpha=.3); simpan(fig, out / "g3_ketidakpastian.png")
